@@ -10,9 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	"github.com/foundriesio/ostreeuploader/pkg/gvariant"
+	"golang.org/x/sys/unix"
 )
 
 // xattrOstreeMeta is the user xattr under which bare-user repos store a content
@@ -63,20 +63,30 @@ func (r *Repo) missingObjects(csums []string, ext string) []string {
 	return out
 }
 
+// finalizeFunc applies an object's on-disk metadata (owner, mode, xattrs,
+// mtime) to its hidden temp file, given as the open file and its path.
+type finalizeFunc func(f *os.File, path string) error
+
+// chmodOnly returns a finalizeFunc that only sets the permission bits.
+func chmodOnly(mode uint32) finalizeFunc {
+	return func(f *os.File, _ string) error {
+		return unix.Fchmod(int(f.Fd()), mode)
+	}
+}
+
 // writeFileAtomic writes data to a fresh temp file in the repo's objects dir,
-// applies prepare (e.g. to set an xattr) on the temp path while it is still
-// hidden, then renames it into place at dst. The parent dir of dst is created
-// if missing.
-func (r *Repo) writeFileAtomic(dst string, data []byte, mode os.FileMode, prepare func(path string) error) error {
-	return r.writeFileAtomicFrom(dst, bytes.NewReader(data), mode, nil, prepare)
+// applies finalize while it is still hidden, then renames it into place at dst.
+// The parent dir of dst is created if missing.
+func (r *Repo) writeFileAtomic(dst string, data []byte, finalize finalizeFunc) error {
+	return r.writeFileAtomicFrom(dst, bytes.NewReader(data), nil, finalize)
 }
 
 // writeFileAtomicFrom is writeFileAtomic sourced from an io.Reader: it copies
 // src into a hidden temp file through a small buffer (so an arbitrarily large
-// body never lands in memory), fsyncs, runs the optional verify hook (e.g. a
-// streamed-checksum check) and prepare hook, then renames into place at dst.
-// If verify fails the temp file is discarded and nothing is published.
-func (r *Repo) writeFileAtomicFrom(dst string, src io.Reader, mode os.FileMode, verify func() error, prepare func(path string) error) error {
+// body never lands in memory), runs the optional verify hook (e.g. a
+// streamed-checksum check), applies finalize, fsyncs, then renames into place
+// at dst. If verify fails the temp file is discarded and nothing is published.
+func (r *Repo) writeFileAtomicFrom(dst string, src io.Reader, verify func() error, finalize finalizeFunc) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -92,34 +102,44 @@ func (r *Repo) writeFileAtomicFrom(dst string, src io.Reader, mode os.FileMode, 
 	if _, err := io.Copy(tmp, src); err != nil {
 		return wrapENOSPC(err)
 	}
-	if err := tmp.Chmod(mode); err != nil {
-		return err
+	// Verify (e.g. checksum) once the full body is written, before any mode
+	// bits (such as setuid) are applied and before the object is made visible
+	// under its content-addressed name.
+	if verify != nil {
+		if err := verify(); err != nil {
+			return err
+		}
 	}
-	// fsync the data before the rename so a power failure cannot leave a renamed
-	// but empty/torn object in the content-addressed store.
+	if finalize != nil {
+		if err := finalize(tmp, tmpName); err != nil {
+			return err
+		}
+	}
+	// fsync the data and metadata before the rename so a power failure cannot
+	// leave a renamed but empty/torn object in the content-addressed store.
 	if err := tmp.Sync(); err != nil {
 		return wrapENOSPC(err)
 	}
 	if err := tmp.Close(); err != nil {
 		return wrapENOSPC(err)
 	}
-	// Verify (e.g. checksum) only after the full body is on disk, before it is
-	// made visible under its content-addressed name.
-	if verify != nil {
-		if err := verify(); err != nil {
-			return err
-		}
-	}
-	if prepare != nil {
-		if err := prepare(tmpName); err != nil {
-			return err
-		}
-	}
 	if err := wrapENOSPC(os.Rename(tmpName, dst)); err != nil {
 		return err
 	}
 	// fsync the parent directory so the rename itself survives a power failure.
 	return syncDir(filepath.Dir(dst))
+}
+
+// setZeroMtime sets a content object's mtime to 0 (OSTREE_TIMESTAMP), leaving
+// its atime alone, as libostree does for every bare mode: checkouts hardlink
+// the objects, and tools that compare mtimes (e.g. guile, Python's .pyc
+// check) then see the same value on every build.
+func setZeroMtime(path string) error {
+	ts := []unix.Timespec{{Nsec: unix.UTIME_OMIT}, {Sec: 0, Nsec: 0}}
+	if err := unix.UtimesNanoAt(unix.AT_FDCWD, path, ts, 0); err != nil {
+		return fmt.Errorf("set mtime: %w", err)
+	}
+	return nil
 }
 
 // syncDir flushes a directory entry change (e.g. a rename into it) to disk.
@@ -141,26 +161,39 @@ func (r *Repo) writeMetadataObject(csum, ext string, raw []byte) error {
 			return fmt.Errorf("%s object %s: checksum mismatch (got %s)", ext, csum, got)
 		}
 	}
-	return r.writeFileAtomic(r.objectPath(csum, ext), raw, 0o644, nil)
+	return r.writeFileAtomic(r.objectPath(csum, ext), raw, chmodOnly(0o644))
 }
 
 // writeContentObject converts a parsed content object into a loose object in the
 // destination repo's mode, after verifying its checksum:
 //
+//   - bare: the file as it is checked out, with its real owner, mode (setuid
+//     and setgid included) and xattrs; a symlink is a real symlink with its
+//     owner and xattrs.
 //   - bare-user: regular file body (or symlink target + trailing NUL), with the
 //     (uuua(ayay)) file metadata stored in the user.ostreemeta xattr.
 //   - bare-user-only: a regular file whose physical mode is the canonical mode
 //     and no xattr, or a real on-disk symlink. uid/gid and xattrs are dropped
 //     (the format cannot store them); only the mode must be representable
 //     (fit 0775), else an error is returned.
+//
+// In every mode a regular file's mtime is 0, as libostree sets it.
 func (r *Repo) writeContentObject(csum string, h fileHeader, content []byte) error {
 	if got := contentObjectID(h, content); got != csum {
 		return fmt.Errorf("content object %s: checksum mismatch (got %s)", csum, got)
 	}
-	if r.repoMode() == modeBareUserOnly {
-		return r.writeContentObjectBareUserOnly(csum, h, content)
+	body := content
+	if h.isSymlink() {
+		if r.repoMode() != modeBareUser {
+			return r.writeSymlinkObject(csum, h)
+		}
+		body = append([]byte(h.symlink), 0) // bare-user: target + trailing NUL
 	}
-	return r.writeContentObjectBareUser(csum, h, content)
+	finalize, err := r.contentFinalizer(csum, h)
+	if err != nil {
+		return err
+	}
+	return r.writeFileAtomic(r.objectPath(csum, "file"), body, finalize)
 }
 
 // writeContentObjectStream is a streaming variant of writeContentObject for a
@@ -168,32 +201,13 @@ func (r *Repo) writeContentObject(csum string, h fileHeader, content []byte) err
 // the destination .file through a small buffer (never holding the whole object
 // in memory), verifying the content-object checksum on the fly. Symlinks (whose
 // body lives in the header, not the stream) must go through writeContentObject.
-//
-// The mode-specific finalization mirrors writeContentObject: bare-user stores an
-// on-disk 0644 file plus the user.ostreemeta xattr; bare-user-only stores the
-// canonical permission bits physically and no xattr (validated first).
 func (r *Repo) writeContentObjectStream(csum string, h fileHeader, body io.Reader) error {
 	if h.isSymlink() {
 		return fmt.Errorf("writeContentObjectStream: %s is a symlink", csum)
 	}
-	var (
-		fileMode os.FileMode = 0o644
-		prepare  func(path string) error
-	)
-	if r.repoMode() == modeBareUserOnly {
-		if err := validateBareUserOnly(csum, h); err != nil {
-			return err
-		}
-		// Physical mode carries the permission bits; no xattr in bare-user-only.
-		fileMode = os.FileMode(h.mode & 0o777)
-	} else {
-		meta := gvariant.EncodeFileMeta(h.uid, h.gid, h.mode, h.xattrs)
-		prepare = func(path string) error {
-			if err := syscall.Setxattr(path, xattrOstreeMeta, meta, 0); err != nil {
-				return fmt.Errorf("set %s: %w", xattrOstreeMeta, err)
-			}
-			return nil
-		}
+	finalize, err := r.contentFinalizer(csum, h)
+	if err != nil {
+		return err
 	}
 	// Hash the header + streamed body so the checksum is verified without a second
 	// pass over the content.
@@ -204,58 +218,41 @@ func (r *Repo) writeContentObjectStream(csum string, h fileHeader, body io.Reade
 		}
 		return nil
 	}
-	return r.writeFileAtomicFrom(r.objectPath(csum, "file"), io.TeeReader(body, sum), fileMode, verify, prepare)
+	return r.writeFileAtomicFrom(r.objectPath(csum, "file"), io.TeeReader(body, sum), verify, finalize)
 }
 
-// writeContentObjectBareUser writes a .file with the metadata held in the
-// user.ostreemeta xattr (symlink stored as target + trailing NUL).
-func (r *Repo) writeContentObjectBareUser(csum string, h fileHeader, content []byte) error {
-	var body []byte
-	if h.isSymlink() {
-		body = append([]byte(h.symlink), 0) // target + trailing NUL
-	} else {
-		body = content
-	}
-	meta := gvariant.EncodeFileMeta(h.uid, h.gid, h.mode, h.xattrs)
-	setMeta := func(path string) error {
-		if err := syscall.Setxattr(path, xattrOstreeMeta, meta, 0); err != nil {
-			return fmt.Errorf("set %s: %w", xattrOstreeMeta, err)
+// contentFinalizer returns the finalizeFunc that gives a content object stored
+// as a regular file the on-disk metadata of the repo's mode (see
+// writeContentObject), then sets its mtime to 0.
+func (r *Repo) contentFinalizer(csum string, h fileHeader) (finalizeFunc, error) {
+	var apply finalizeFunc
+	switch r.repoMode() {
+	case modeBare:
+		apply = bareFinalizer(h)
+	case modeBareUserOnly:
+		if err := validateBareUserOnly(csum, h); err != nil {
+			return nil, err
 		}
-		return nil
+		// Physical mode carries the permission bits; no xattr in bare-user-only.
+		apply = chmodOnly(h.mode & 0o777)
+	default: // bare-user
+		meta := gvariant.EncodeFileMeta(h.uid, h.gid, h.mode, h.xattrs)
+		apply = func(f *os.File, _ string) error {
+			if err := unix.Fchmod(int(f.Fd()), 0o644); err != nil {
+				return err
+			}
+			if err := unix.Fsetxattr(int(f.Fd()), xattrOstreeMeta, meta, 0); err != nil {
+				return fmt.Errorf("set %s: %w", xattrOstreeMeta, err)
+			}
+			return nil
+		}
 	}
-	return r.writeFileAtomic(r.objectPath(csum, "file"), body, 0o644, setMeta)
-}
-
-// writeContentObjectBareUserOnly writes a .file in bare-user-only mode: a real
-// symlink, or a regular file whose physical permission bits carry the mode (no
-// xattr). It enforces the bare-user-only representability constraints.
-func (r *Repo) writeContentObjectBareUserOnly(csum string, h fileHeader, content []byte) error {
-	if h.isSymlink() {
-		// A real on-disk symlink; metadata is not stored (canonical uid/gid 0).
-		dst := r.objectPath(csum, "file")
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	return func(f *os.File, path string) error {
+		if err := apply(f, path); err != nil {
 			return err
 		}
-		// Symlink atomically via a temp name + rename.
-		tmp := dst + ".tmp"
-		_ = os.Remove(tmp)
-		if err := os.Symlink(h.symlink, tmp); err != nil {
-			return wrapENOSPC(err)
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			os.Remove(tmp)
-			return wrapENOSPC(err)
-		}
-		// fsync the parent directory so the symlink rename survives a power failure.
-		return syncDir(filepath.Dir(dst))
-	}
-	if err := validateBareUserOnly(csum, h); err != nil {
-		return err
-	}
-	// Physical mode carries the permission bits (libostree stores it verbatim
-	// after validation); type bits are implicit in being a regular file.
-	mode := os.FileMode(h.mode & 0o777)
-	return r.writeFileAtomic(r.objectPath(csum, "file"), content, mode, nil)
+		return setZeroMtime(path)
+	}, nil
 }
 
 // validateBareUserOnly rejects content a bare-user-only repo cannot represent in

@@ -159,8 +159,11 @@ func (r *Repo) Pull(ctx context.Context, opts PullOptions) (*PullResult, error) 
 		return nil, err
 	}
 	// Resolve the repo mode once now, before any concurrent content writes read
-	// it, so the lazy cache is populated single-threaded.
-	r.repoMode()
+	// it, so the lazy cache is populated single-threaded. Refuse a mode this
+	// package cannot write, rather than filling it with another mode's layout.
+	if err := r.checkWritable(); err != nil {
+		return nil, err
+	}
 
 	t, err := newTransport(opts.Remote)
 	if err != nil {

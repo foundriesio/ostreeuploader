@@ -39,3 +39,11 @@ format:
 check:
 	@test -z $(shell gofmt -l ./) || echo "[WARN] Fix formatting issues with 'make format'"
 	$(linter) run
+
+# The bare-mode tests need root, and CAP_SYS_ADMIN to write security.* xattrs,
+# so they skip under a plain `go test`. This runs the ostree package tests as
+# root in a privileged container, with /tmp on tmpfs for xattr support.
+TEST_IMAGE ?= golang:1.25-trixie
+test-root:
+	docker run --rm --privileged --tmpfs /tmp:exec -e DEBIAN_FRONTEND=noninteractive -v $(CURDIR):/src -w /src $(TEST_IMAGE) \
+		sh -c 'apt-get update -qq && apt-get install -y -qq ostree >/dev/null && go test ./pkg/ostree/...'
