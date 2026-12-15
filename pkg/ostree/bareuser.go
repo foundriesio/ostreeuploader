@@ -51,6 +51,18 @@ func (r *Repo) hasObject(csum, ext string) bool {
 	return err == nil
 }
 
+// missingObjects returns the checksums in csums whose loose <csum>.<ext> object
+// is not present, in the same order.
+func (r *Repo) missingObjects(csums []string, ext string) []string {
+	var out []string
+	for _, c := range csums {
+		if !r.hasObject(c, ext) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // writeFileAtomic writes data to a fresh temp file in the repo's objects dir,
 // applies prepare (e.g. to set an xattr) on the temp path while it is still
 // hidden, then renames it into place at dst. The parent dir of dst is created
