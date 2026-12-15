@@ -80,3 +80,27 @@ func TestValidateBareUserOnly(t *testing.T) {
 		})
 	}
 }
+
+// TestPullAgainFetchesNothing pulls the same commit twice into a bare-user-only
+// repo. Its symlink object is a real symlink whose target does not resolve in
+// objects/, so presence must not follow the link, or every pull downloads the
+// symlink again.
+func TestPullAgainFetchesNothing(t *testing.T) {
+	requireOstree(t)
+	srcRepo, _, commit := makeContentRepoOpts(t, true)
+	srv := httptest.NewServer(http.FileServer(http.Dir(srcRepo)))
+	defer srv.Close()
+
+	r := OpenRepo(filepath.Join(t.TempDir(), "dest")).WithMode(modeBareUserOnly)
+	opts := PullOptions{Remote: RemoteConfig{BaseURL: srv.URL}, Commit: commit}
+	if _, err := r.Pull(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Pull(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ContentFetched != 0 || res.MetaFetched != 0 {
+		t.Errorf("second pull fetched objects: %+v", res)
+	}
+}

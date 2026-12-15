@@ -47,7 +47,7 @@ func (r *Repo) ensureRepo() error {
 
 // hasObject reports whether the loose object <csum>.<ext> already exists.
 func (r *Repo) hasObject(csum, ext string) bool {
-	_, err := os.Stat(r.objectPath(csum, ext))
+	_, err := os.Lstat(r.objectPath(csum, ext))
 	return err == nil
 }
 
