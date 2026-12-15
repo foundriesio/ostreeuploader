@@ -278,7 +278,9 @@ func (r *Repo) commitPartialPath(commit string) string {
 
 // markCommitPartial creates (partial=true) or removes (partial=false) the
 // state/<commit>.commitpartial marker. The marker signals that not all of the
-// commit's objects are present yet, enabling a safe resume.
+// commit's objects are present yet, enabling a safe resume. Both changes are
+// made durable: a marker lost in a power cut would leave an incomplete commit
+// that looks complete, and libostree would then deploy it.
 func (r *Repo) markCommitPartial(commit string, partial bool) error {
 	p := r.commitPartialPath(commit)
 	if partial {
@@ -289,12 +291,22 @@ func (r *Repo) markCommitPartial(commit string, partial bool) error {
 		if err != nil {
 			return err
 		}
-		return f.Close()
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return wrapENOSPC(err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		return syncDir(filepath.Dir(p))
 	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(p); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(p))
 }
 
 // isCommitPartial reports whether the commit is marked partial.
@@ -303,13 +315,44 @@ func (r *Repo) isCommitPartial(commit string) bool {
 	return err == nil
 }
 
-// writeRef writes refs/heads/<ref> with the commit checksum.
+// writeRef writes refs/heads/<ref> with the commit checksum, atomically: the
+// new content goes to a temp file under tmp/, which is fsynced and renamed
+// over the ref, so a power cut leaves either the old or the new commit, and no
+// stray temp file among the refs.
 func (r *Repo) writeRef(ref, commit string) error {
 	p := filepath.Join(r.path, "refs", "heads", filepath.FromSlash(ref))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(p, []byte(commit+"\n"), 0o644)
+	tmpDir := filepath.Join(r.path, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(tmpDir, "ref-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		tmp.Close()
+		os.Remove(tmpName) // no-op once renamed
+	}()
+	if _, err := tmp.WriteString(commit + "\n"); err != nil {
+		return wrapENOSPC(err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return wrapENOSPC(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(p))
 }
 
 func sha256Sum(b []byte) []byte {
