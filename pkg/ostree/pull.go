@@ -84,6 +84,10 @@ type fetcher struct {
 	contentTotal int          // total objects in the current phase (0 if unknown)
 	contentDone  int          // content/delta objects completed (fetched or already present)
 	lastEmit     time.Time    // last throttled byte-progress emission
+
+	// quietSkips stops counting objects already present as resume skips; set
+	// for the walk after a static delta, where most objects were just written.
+	quietSkips bool
 }
 
 // emit reports the current progress snapshot to the callback. Caller must NOT
@@ -155,8 +159,11 @@ func (r *Repo) Pull(ctx context.Context, opts PullOptions) (*PullResult, error) 
 		return nil, err
 	}
 	// Resolve the repo mode once now, before any concurrent content writes read
-	// it, so the lazy cache is populated single-threaded.
-	r.repoMode()
+	// it, so the lazy cache is populated single-threaded. Refuse a mode this
+	// package cannot write, rather than filling it with another mode's layout.
+	if err := r.checkWritable(); err != nil {
+		return nil, err
+	}
 
 	t, err := newTransport(opts.Remote)
 	if err != nil {
@@ -209,26 +216,38 @@ func (r *Repo) Pull(ctx context.Context, opts PullOptions) (*PullResult, error) 
 		f.stats.UsedDelta = ok
 	}
 
-	if !deltaDone {
-		// Full object pull: walk the tree, fetching metadata concurrently and
-		// collecting the set of content objects to download.
-		content := newCsumSet()
-		walkCtx, walkCancel := context.WithCancel(ctx)
-		wp := newWalkPool(pullConcurrency(opts.Concurrency), walkCancel)
-		err := f.walkDirTree(walkCtx, c.RootDirTree, c.RootDirMeta, content, wp)
-		walkCancel()
-		if err != nil {
-			return nil, err
-		}
-		// Fetch content objects concurrently (each resumable). The total is known
-		// up front, so progress can report N/M objects.
+	// Walk the tree, fetching metadata concurrently and collecting the set of
+	// content objects to download. After a static delta the walk still runs:
+	// the superblock's fallback objects are in no part, and the delta assumes
+	// every object of the base commit is present, so whatever is missing is
+	// fetched here as a plain object. Objects the delta wrote cost a stat each,
+	// and are not counted as resume skips.
+	if deltaDone {
 		f.mu.Lock()
-		f.curPhase = PhaseContent
-		f.contentTotal = len(content.list())
+		f.quietSkips = true
 		f.mu.Unlock()
-		if err := f.fetchContentObjects(ctx, content.list(), opts.Concurrency); err != nil {
-			return nil, err
-		}
+	}
+	content := newCsumSet()
+	walkCtx, walkCancel := context.WithCancel(ctx)
+	wp := newWalkPool(pullConcurrency(opts.Concurrency), walkCancel)
+	err = f.walkDirTree(walkCtx, c.RootDirTree, c.RootDirMeta, content, wp)
+	walkCancel()
+	if err != nil {
+		return nil, err
+	}
+	toFetch := content.list()
+	if deltaDone {
+		toFetch = r.missingObjects(toFetch, "file")
+	}
+	// Fetch content objects concurrently (each resumable). The total is known
+	// up front, so progress can report N/M objects.
+	f.mu.Lock()
+	f.curPhase = PhaseContent
+	f.contentTotal = len(toFetch)
+	f.contentDone = 0
+	f.mu.Unlock()
+	if err := f.fetchContentObjects(ctx, toFetch, opts.Concurrency); err != nil {
+		return nil, err
 	}
 
 	// 3. All objects present: clear the partial marker, then write the ref.
@@ -647,7 +666,9 @@ func (f *fetcher) addContent() {
 // not advance content-phase completion.
 func (f *fetcher) addSkipped() {
 	f.mu.Lock()
-	f.stats.ObjectsSkipped++
+	if !f.quietSkips {
+		f.stats.ObjectsSkipped++
+	}
 	f.mu.Unlock()
 	f.emit()
 }

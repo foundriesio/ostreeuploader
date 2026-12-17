@@ -88,7 +88,10 @@ it off again, drop the `.bbappend`. Without it (and without a published static
 delta) `update-size` cannot estimate a size and exits 4.
 
 ##### pull
-Pulls a commit (and every object it references) into a local bare-user repo. The
+Pulls a commit (and every object it references) into a local repo. A new repo
+is created in bare-user mode; an existing repo may also be in bare mode, such
+as a sysroot's `/ostree/repo` (root only, since it stores each file's real
+owner, mode and xattrs), or bare-user-only. Other modes are refused. The
 pull is delta-aware and resumable: pass `--from` to use the from→target static
 delta when the remote publishes one (falling back to a full object pull), and
 re-running resumes an interrupted pull.

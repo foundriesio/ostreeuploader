@@ -6,7 +6,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -82,6 +84,74 @@ func TestPullDeltaFallback(t *testing.T) {
 	}
 	if res.UsedDelta {
 		t.Fatalf("expected full-pull fallback, but delta was used")
+	}
+	out := run(t, "ostree", "--repo="+dest, "fsck")
+	if !strings.Contains(out, "no errors found") {
+		t.Errorf("fsck failed:\n%s", out)
+	}
+}
+
+// makeFallbackDeltaRepo builds an archive repo with two root-owned commits and a
+// from->to static delta whose superblock lists fallback objects: v2 adds a 2 MB
+// random file, and --min-fallback-size=1 makes the delta compiler ship every
+// new object of 1 MB or more as a plain object instead of inside a part.
+func makeFallbackDeltaRepo(t *testing.T) (string, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	tree := filepath.Join(dir, "tree")
+	mustMkdir(t, filepath.Join(tree, "usr", "bin"))
+	mustMkdir(t, filepath.Join(tree, "etc"))
+	run(t, "ostree", "--repo="+repo, "init", "--mode=archive")
+
+	os.WriteFile(filepath.Join(tree, "etc", "version"), []byte("v1\n"), 0o644)
+	from := strings.TrimSpace(run(t, "ostree", "--repo="+repo, "commit", "--branch=main",
+		"--owner-uid=0", "--owner-gid=0", "--tree=dir="+tree))
+
+	writeRandom(t, filepath.Join(tree, "usr", "bin", "big"), 2_000_000)
+	os.WriteFile(filepath.Join(tree, "etc", "version"), []byte("v2\n"), 0o644)
+	to := strings.TrimSpace(run(t, "ostree", "--repo="+repo, "commit", "--branch=main",
+		"--owner-uid=0", "--owner-gid=0", "--tree=dir="+tree))
+
+	run(t, "ostree", "--repo="+repo, "static-delta", "generate",
+		"--min-fallback-size=1", "--from="+from, "--to="+to)
+	show := run(t, "ostree", "--repo="+repo, "static-delta", "show", from+"-"+to)
+	if !regexp.MustCompile(`Number of fallback entries: [1-9]`).MatchString(show) {
+		t.Fatalf("delta has no fallback objects:\n%s", show)
+	}
+	return repo, from, to
+}
+
+// TestPullDeltaFetchesFallbackObjects pulls an update through a static delta
+// whose superblock lists fallback objects. Those objects are in no part, so the
+// pull must fetch them as plain objects before it reports the commit complete.
+func TestPullDeltaFetchesFallbackObjects(t *testing.T) {
+	requireOstree(t)
+	srcRepo, from, to := makeFallbackDeltaRepo(t)
+	srv := httptest.NewServer(http.FileServer(http.Dir(srcRepo)))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "dest")
+	r := OpenRepo(dest).WithMode(modeBareUserOnly)
+	ctx := context.Background()
+	if _, err := r.Pull(ctx, PullOptions{Remote: RemoteConfig{BaseURL: srv.URL}, Commit: from}); err != nil {
+		t.Fatalf("pull from: %v", err)
+	}
+	res, err := r.Pull(ctx, PullOptions{Remote: RemoteConfig{BaseURL: srv.URL}, Commit: to, From: from})
+	if err != nil {
+		t.Fatalf("delta pull: %v", err)
+	}
+	if !res.UsedDelta {
+		t.Fatalf("expected the delta path, got %+v", res)
+	}
+	if res.ContentFetched == 0 {
+		t.Errorf("no fallback content object fetched: %+v", res)
+	}
+	if res.ObjectsSkipped != 0 {
+		t.Errorf("objects already present counted as resume skips: %+v", res)
+	}
+	if r.isCommitPartial(to) {
+		t.Errorf("commit still marked partial")
 	}
 	out := run(t, "ostree", "--repo="+dest, "fsck")
 	if !strings.Contains(out, "no errors found") {

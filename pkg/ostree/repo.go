@@ -32,7 +32,8 @@ func OpenRepo(path string) *Repo { return &Repo{path: path} }
 
 // WithMode sets the on-disk mode used when initializing a fresh repo (see
 // ensureRepo). It has no effect on an already-initialized repo, whose mode is
-// read from its config. Valid values: "bare-user", "bare-user-only".
+// read from its config. Valid values: "bare", "bare-user", "bare-user-only".
+// A bare repo, such as a sysroot's /ostree/repo, can only be written as root.
 func (r *Repo) WithMode(mode string) *Repo {
 	if mode != "" {
 		r.initMode = mode
@@ -45,9 +46,28 @@ func (r *Repo) Path() string { return r.path }
 
 // Repo modes this package can write into.
 const (
+	modeBare         = "bare"
 	modeBareUser     = "bare-user"
 	modeBareUserOnly = "bare-user-only"
 )
+
+// checkWritable returns an error unless the repo's mode is one this package
+// can write into, and, for a bare repo, the process runs as root: a bare repo
+// stores each file's real owner, mode and xattrs, which needs chown and
+// security.* xattrs.
+func (r *Repo) checkWritable() error {
+	switch mode := r.repoMode(); mode {
+	case modeBareUser, modeBareUserOnly:
+		return nil
+	case modeBare:
+		if os.Geteuid() != 0 {
+			return fmt.Errorf("repo %s is in bare mode, which can only be written as root", r.path)
+		}
+		return nil
+	default:
+		return fmt.Errorf("repo %s: cannot write into mode %q (want bare, bare-user or bare-user-only)", r.path, mode)
+	}
+}
 
 // reModeLine matches a `mode=<value>` line in the repo config's [core] section.
 var reModeLine = regexp.MustCompile(`(?m)^\s*mode\s*=\s*(\S+)\s*$`)

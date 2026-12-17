@@ -160,7 +160,7 @@ func (h headerFlags) Set(v string) error {
 
 func cmdPull(args []string) int {
 	fs := flag.NewFlagSet("pull", flag.ExitOnError)
-	repo := fs.String("repo", "", "path to local bare-user ostree repo (created if absent)")
+	repo := fs.String("repo", "", "path to local ostree repo: an existing bare (root only), bare-user or bare-user-only repo, or a new bare-user repo created if absent")
 	from := fs.String("from", "", "current/base commit; enables the static-delta fast path")
 	noDelta := fs.Bool("no-delta", false, "force a full object pull (disable static deltas)")
 	jobs := fs.Int("jobs", 8, "concurrent content downloads")

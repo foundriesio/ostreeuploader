@@ -18,12 +18,15 @@ import (
 //
 // fiopull is intentionally Device-Gateway-agnostic: it fetches from a plain
 // HTTP(s) server (e.g. a signed object-store / GCS URL) and does not speak the
-// gateway's download-urls protocol or use device mTLS credentials. Any auth is
-// carried by the caller through the URL itself (a signed URL) or via Headers
-// (e.g. "Authorization: Bearer ..."). Headers are sent on every request.
+// gateway's download-urls protocol. Any auth is carried by the caller through
+// the URL itself (a signed URL), via Headers (e.g. "Authorization: Bearer
+// ...") or via Client (e.g. mTLS). Headers are sent on every request.
 type RemoteConfig struct {
 	BaseURL string
 	Headers map[string]string
+	// Client, if set, makes the http(s) requests in place of the default
+	// client, such as one with the device's mTLS credentials.
+	Client *http.Client
 }
 
 // transport abstracts fetching a repo-relative path, so http:// and file://
@@ -47,7 +50,11 @@ func newTransport(rc RemoteConfig) (transport, error) {
 		return &fileTransport{root: u.Path}, nil
 	case "http", "https":
 		base := strings.TrimRight(rc.BaseURL, "/")
-		return &httpTransport{client: &http.Client{Transport: newHTTPRoundTripper()}, base: base, headers: rc.Headers}, nil
+		client := rc.Client
+		if client == nil {
+			client = &http.Client{Transport: newHTTPRoundTripper()}
+		}
+		return &httpTransport{client: client, base: base, headers: rc.Headers}, nil
 	default:
 		return nil, fmt.Errorf("unsupported remote scheme %q", u.Scheme)
 	}

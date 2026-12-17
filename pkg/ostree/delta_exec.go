@@ -303,7 +303,7 @@ func metaExt(t byte) string {
 // object already present in the repo, for use as a delta read-source.
 func (r *Repo) readContentObject(csum string) ([]byte, error) {
 	path := r.objectPath(csum, "file")
-	if r.repoMode() == modeBareUserOnly {
+	if mode := r.repoMode(); mode == modeBareUserOnly || mode == modeBare {
 		// The .file body IS the raw content (regular file) or, for a symlink,
 		// the link target (no trailing NUL on disk).
 		fi, err := os.Lstat(path)

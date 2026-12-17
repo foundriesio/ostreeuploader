@@ -80,3 +80,46 @@ func TestValidateBareUserOnly(t *testing.T) {
 		})
 	}
 }
+
+// TestPullAgainFetchesNothing pulls the same commit twice into a bare-user-only
+// repo. Its symlink object is a real symlink whose target does not resolve in
+// objects/, so presence must not follow the link, or every pull downloads the
+// symlink again.
+func TestPullAgainFetchesNothing(t *testing.T) {
+	requireOstree(t)
+	srcRepo, _, commit := makeContentRepoOpts(t, true)
+	srv := httptest.NewServer(http.FileServer(http.Dir(srcRepo)))
+	defer srv.Close()
+
+	r := OpenRepo(filepath.Join(t.TempDir(), "dest")).WithMode(modeBareUserOnly)
+	opts := PullOptions{Remote: RemoteConfig{BaseURL: srv.URL}, Commit: commit}
+	if _, err := r.Pull(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Pull(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ContentFetched != 0 || res.MetaFetched != 0 {
+		t.Errorf("second pull fetched objects: %+v", res)
+	}
+}
+
+// TestPullWithClient pulls over TLS with the remote's own client, which is
+// the only one that trusts the server.
+func TestPullWithClient(t *testing.T) {
+	requireOstree(t)
+	srcRepo, _, commit := makeContentRepoOpts(t, true)
+	srv := httptest.NewTLSServer(http.FileServer(http.Dir(srcRepo)))
+	defer srv.Close()
+
+	r := OpenRepo(filepath.Join(t.TempDir(), "dest")).WithMode(modeBareUserOnly)
+	opts := PullOptions{Remote: RemoteConfig{BaseURL: srv.URL}, Commit: commit}
+	if _, err := r.Pull(context.Background(), opts); err == nil {
+		t.Fatal("pull with the default client trusted the test server")
+	}
+	opts.Remote.Client = srv.Client()
+	if _, err := r.Pull(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+}
